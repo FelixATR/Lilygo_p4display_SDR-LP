@@ -1,0 +1,43 @@
+menu "LilyGO T-Display-P4 Low-Power SDR"
+
+    config SDRLP_DEFAULT_BRIGHTNESS
+        int "Default AMOLED brightness (0-255)"
+        range 15 255
+        default 90
+        help
+            Default AMOLED brightness ramped smoothly after boot.
+            Keeping this around 70-100 (~30-40%) significantly reduces peak
+            battery current while remaining crisp on the true-black UI.
+
+    config SDRLP_UI_TARGET_FPS
+        int "Target UI / Waterfall frame rate (Hz)"
+        range 5 30
+        default 12
+        help
+            Caps AMOLED framebuffer redraw rate to save CPU and PSRAM bandwidth.
+
+    config SDRLP_VBAT_ECO_MV
+        int "Eco-throttle battery threshold (mV)"
+        range 3300 3800
+        default 3500
+        help
+            Below this battery voltage, the power governor dims the AMOLED,
+            lowers UI refresh rate, and caps USB SDR sample rates.
+
+    config SDRLP_VBAT_CRITICAL_MV
+        int "Brownout-shield radio park threshold (mV)"
+        range 3150 3600
+        default 3350
+        help
+            Below this battery voltage (or on a sharp >250 mV sag), the power
+            governor mutes audio and parks the active radio to RADIO_OFF to
+            prevent a hardware brownout boot loop.
+
+    config SDRLP_ENABLE_AUDIO_BOOT_TEST
+        bool "Allow audio amp on boot (NOT recommended on battery)"
+        default n
+        help
+            Keep disabled so the NS4150B amplifier stays power-gated until
+            the user explicitly unmutes audio demodulation.
+
+endmenu

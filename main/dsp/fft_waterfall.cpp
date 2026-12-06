@@ -134,50 +134,47 @@ void FftWaterfall::push_dbm_row(const float* bins_dbm) {
 }
 
 void FftWaterfall::push_packet(const RadioDataPacket& pkt) {
-    if (!pkt.data || pkt.count == 0) return;
+    if (!lock_ || !pkt.data || pkt.count == 0) return;
     center_hz_ = pkt.center_freq_hz;
     span_hz_ = pkt.span_hz;
 
-    float bins_dbm[kBins];
-
+    // Use member scratch buffers instead of 3 KB of stack arrays!
     if (pkt.format == SampleFormat::kSpectrumDbm) {
         const float* src = static_cast<const float*>(pkt.data);
         for (int i = 0; i < kBins; ++i) {
             size_t idx = (static_cast<size_t>(i) * pkt.count) / kBins;
             if (idx >= pkt.count) idx = pkt.count - 1;
-            bins_dbm[i] = src[idx];
+            work_bins_dbm_[i] = src[idx];
         }
-        push_dbm_row(bins_dbm);
+        push_dbm_row(work_bins_dbm_);
         return;
     }
 
     if (pkt.count < static_cast<size_t>(kBins)) return;
 
-    float re[kBins];
-    float im[kBins];
     if (pkt.format == SampleFormat::kIqU8) {
         const uint8_t* iq = static_cast<const uint8_t*>(pkt.data);
         for (int i = 0; i < kBins; ++i) {
-            re[i] = (static_cast<float>(iq[2 * i]) - 127.5f) * (1.0f / 128.0f) * hann_[i];
-            im[i] = (static_cast<float>(iq[2 * i + 1]) - 127.5f) * (1.0f / 128.0f) * hann_[i];
+            work_re_[i] = (static_cast<float>(iq[2 * i]) - 127.5f) * (1.0f / 128.0f) * hann_[i];
+            work_im_[i] = (static_cast<float>(iq[2 * i + 1]) - 127.5f) * (1.0f / 128.0f) * hann_[i];
         }
     } else {
         const int8_t* iq = static_cast<const int8_t*>(pkt.data);
         for (int i = 0; i < kBins; ++i) {
-            re[i] = static_cast<float>(iq[2 * i]) * (1.0f / 128.0f) * hann_[i];
-            im[i] = static_cast<float>(iq[2 * i + 1]) * (1.0f / 128.0f) * hann_[i];
+            work_re_[i] = static_cast<float>(iq[2 * i]) * (1.0f / 128.0f) * hann_[i];
+            work_im_[i] = static_cast<float>(iq[2 * i + 1]) * (1.0f / 128.0f) * hann_[i];
         }
     }
 
-    compute_fft_256(re, im);
+    compute_fft_256(work_re_, work_im_);
 
     // FFT shift: negative frequencies on left, DC in center, positive on right
     for (int i = 0; i < kBins; ++i) {
         int src_i = (i + kBins / 2) & (kBins - 1);
-        float p = (re[src_i] * re[src_i] + im[src_i] * im[src_i]) * (1.0f / (kBins * kBins)) + 1e-12f;
-        bins_dbm[i] = 10.0f * std::log10f(p) - 20.0f;
+        float p = (work_re_[src_i] * work_re_[src_i] + work_im_[src_i] * work_im_[src_i]) * (1.0f / (kBins * kBins)) + 1e-12f;
+        work_bins_dbm_[i] = 10.0f * std::log10f(p) - 20.0f;
     }
-    push_dbm_row(bins_dbm);
+    push_dbm_row(work_bins_dbm_);
 }
 
 void FftWaterfall::copy_spectrum(float* dst_dbm, float* peak_dbm_out, int* peak_bin_out) {

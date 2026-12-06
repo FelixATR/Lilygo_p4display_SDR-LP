@@ -166,6 +166,7 @@ esp_err_t RadioArbiter::select_radio(RadioId target, RadioDataCallback cb) {
     }
 
     ESP_LOGI(TAG, "Powering ON radio: %s (typ ~%u mA)", caps.full_name, caps.typ_ma);
+    if (power_gov_) power_gov_->note_radio_attempt(caps.short_name);
     esp_err_t err = next->power_on();
     if (err != ESP_OK) {
         snprintf(status_msg_, sizeof(status_msg_), "%s: %s", caps.short_name, next->status_text());

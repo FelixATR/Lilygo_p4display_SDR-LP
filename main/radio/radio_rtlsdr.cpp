@@ -301,7 +301,7 @@ esp_err_t RadioRtlSdr::power_on() {
     usb_installed_ = true;
     usb_running_.store(true);
 
-    xTaskCreatePinnedToCore(usb_daemon_task, "rtl_usb_d", 4096, this, 5, &daemon_task_, 1);
+    xTaskCreatePinnedToCore(usb_daemon_task, "rtl_usb_d", 6144, this, 5, &daemon_task_, 1);
 
     usb_host_client_config_t cli_cfg = {};
     cli_cfg.is_synchronous = false;
@@ -315,7 +315,7 @@ esp_err_t RadioRtlSdr::power_on() {
         return err;
     }
 
-    xTaskCreatePinnedToCore(usb_client_task, "rtl_usb_c", 4096, this, 5, &client_task_, 1);
+    xTaskCreatePinnedToCore(usb_client_task, "rtl_usb_c", 8192, this, 5, &client_task_, 1);
 
     // Wait up to 2.5 s for RTL-SDR enumeration (handles V1.0 missing VBUS cleanly!)
     if (xSemaphoreTake(dev_ready_sem_, pdMS_TO_TICKS(2500)) != pdTRUE || !dev_found_.load()) {
@@ -370,18 +370,29 @@ esp_err_t RadioRtlSdr::power_off() {
         dev_hdl_ = nullptr;
     }
 
+    // Order matters for ESP-IDF USB Host teardown:
+    // 1) Stop client task & deregister client while daemon is still running so
+    //    daemon receives USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS and frees devices.
+    // 2) Then stop daemon task and call usb_host_uninstall().
     usb_running_.store(false);
-    for (int i = 0; i < 40 && (client_task_ || daemon_task_); ++i) {
+    if (client_hdl_) {
+        usb_host_client_unblock(client_hdl_);
+    }
+    for (int i = 0; i < 40 && client_task_; ++i) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-
     if (client_hdl_) {
         usb_host_client_deregister(client_hdl_);
         client_hdl_ = nullptr;
     }
+    for (int i = 0; i < 40 && daemon_task_; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     if (usb_installed_) {
-        usb_host_uninstall();
-        usb_installed_ = false;
+        usb_host_device_free_all();
+        if (usb_host_uninstall() == ESP_OK) {
+            usb_installed_ = false;
+        }
     }
     if (dev_ready_sem_) { vSemaphoreDelete(dev_ready_sem_); dev_ready_sem_ = nullptr; }
     if (ctrl_done_sem_) { vSemaphoreDelete(ctrl_done_sem_); ctrl_done_sem_ = nullptr; }

@@ -680,7 +680,10 @@ void UiApp::draw_land_power() {
     snprintf(buf, sizeof(buf), "Shield Saves: %lu  Heals: %lu",
              static_cast<unsigned long>(r.brownout_saves), static_cast<unsigned long>(r.expander_heals));
     c2(buf, color::kLightGray);
-    c2("DPI Clock: 48 MHz (Zero-Copy)", color::kMidGray);
+    c2("DPI Clock: 48 MHz (VSYNC 2xFB)", color::kMidGray);
+    if (ctx_.power) {
+        d->draw_text(470, y2, ctx_.power->last_reset_summary(), color::kAmber, color::kBlack, 1);
+    }
 
     // Column 3: Controls (x = 918..1204)
     d->draw_rect(918, 160, 286, 68, color::kCyan);

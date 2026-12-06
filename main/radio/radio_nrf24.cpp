@@ -111,7 +111,7 @@ esp_err_t RadioNrf24::start_rx(RadioDataCallback cb) {
     stop_rx();
     cb_ = std::move(cb);
     streaming_.store(true);
-    xTaskCreatePinnedToCore(rx_task_trampoline, "nrf24_rx", 4096, this, 4, &rx_task_, 1);
+    xTaskCreatePinnedToCore(rx_task_trampoline, "nrf24_rx", 8192, this, 4, &rx_task_, 1);
     return ESP_OK;
 }
 

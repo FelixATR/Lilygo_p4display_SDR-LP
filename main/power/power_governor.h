@@ -67,6 +67,10 @@ public:
     uint16_t min_voltage_mv() const { return min_voltage_mv_; }
     const char* last_event() const { return last_event_; }
 
+    // Record attempted radio switch in RTC RAM so any unexpected reboot shows exact culprit!
+    void note_radio_attempt(const char* radio_name);
+    const char* last_reset_summary() const { return reset_summary_; }
+
     // Manual override to clear Brownout Shield once battery recovers or charger is attached
     void clear_shield_if_recovered();
 
@@ -98,4 +102,5 @@ private:
     RailStatus rails_;
     uint8_t saved_brightness_ = 90;
     char last_event_[96] = "Staggered low-power boot OK";
+    char reset_summary_[96] = "Reset: POWERON";
 };

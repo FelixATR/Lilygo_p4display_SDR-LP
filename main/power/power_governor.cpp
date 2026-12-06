@@ -1,15 +1,42 @@
 #include "power/power_governor.h"
 #include "board/p4_pins.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_pm.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 constexpr const char* TAG = "power_gov";
+constexpr uint32_t kRtcMagic = 0x53445234U;
+
+struct RtcBootLog {
+    uint32_t magic;
+    uint16_t last_mv;
+    int16_t  last_ma;
+    char     last_radio[16];
+};
+
+RTC_NOINIT_ATTR RtcBootLog s_rtc_log;
+
+const char* reset_reason_name(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:   return "POWERON/SAG";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT";
+        case ESP_RST_PANIC:     return "SW_PANIC";
+        case ESP_RST_INT_WDT:   return "INT_WDT";
+        case ESP_RST_TASK_WDT:  return "TASK_WDT";
+        case ESP_RST_WDT:       return "OTHER_WDT";
+        case ESP_RST_SW:        return "SW_RESET";
+        case ESP_RST_EXT:       return "EXT_RST";
+        default:                return "OTHER";
+    }
+}
 }  // namespace
 
 void PowerGovernor::apply_cpu_pm_policy(int max_mhz) {
@@ -19,6 +46,21 @@ void PowerGovernor::apply_cpu_pm_policy(int max_mhz) {
 }
 
 esp_err_t PowerGovernor::init_buses_and_safe_rails() {
+    // Capture hardware reset reason + previous RTC telemetry before overwriting
+    esp_reset_reason_t rr = esp_reset_reason();
+    if (s_rtc_log.magic == kRtcMagic) {
+        snprintf(reset_summary_, sizeof(reset_summary_), "LastRst:%s (%s %umV %+dmA)",
+                 reset_reason_name(rr), s_rtc_log.last_radio,
+                 s_rtc_log.last_mv, s_rtc_log.last_ma);
+    } else {
+        snprintf(reset_summary_, sizeof(reset_summary_), "LastRst:%s (cold boot)", reset_reason_name(rr));
+    }
+    ESP_LOGI(TAG, "%s", reset_summary_);
+    s_rtc_log.magic = kRtcMagic;
+    snprintf(s_rtc_log.last_radio, sizeof(s_rtc_log.last_radio), "BOOT");
+    s_rtc_log.last_mv = 0;
+    s_rtc_log.last_ma = 0;
+
     // Start CPU at moderate frequency during boot to limit inrush (180 MHz = 360/2)
     apply_cpu_pm_policy(180);
 
@@ -202,6 +244,13 @@ bool PowerGovernor::has_headroom_for_radio(bool is_usb_sdr, char* reason_buf, si
     return true;
 }
 
+void PowerGovernor::note_radio_attempt(const char* radio_name) {
+    s_rtc_log.magic = kRtcMagic;
+    snprintf(s_rtc_log.last_radio, sizeof(s_rtc_log.last_radio), "%s", radio_name ? radio_name : "?");
+    s_rtc_log.last_mv = last_batt_.voltage_mv;
+    s_rtc_log.last_ma = last_batt_.current_ma;
+}
+
 void PowerGovernor::clear_shield_if_recovered() {
     if (!last_batt_.valid || last_batt_.voltage_mv >= CONFIG_SDRLP_VBAT_CRITICAL_MV + 120 || last_batt_.charging) {
         tier_ = PowerTier::kNormal;
@@ -290,4 +339,6 @@ void PowerGovernor::tick() {
     }
 
     last_batt_ = t;
+    s_rtc_log.last_mv = t.voltage_mv;
+    s_rtc_log.last_ma = t.current_ma;
 }

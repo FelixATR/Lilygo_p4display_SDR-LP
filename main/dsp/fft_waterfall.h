@@ -35,6 +35,9 @@ private:
 
     SemaphoreHandle_t lock_ = nullptr;
     float hann_[kBins] = {};
+    float work_bins_dbm_[kBins] = {};
+    float work_re_[kBins] = {};
+    float work_im_[kBins] = {};
     float smooth_dbm_[kBins] = {};
     float peak_dbm_ = -110.0f;
     int peak_bin_ = kBins / 2;

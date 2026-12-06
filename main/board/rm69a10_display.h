@@ -69,11 +69,13 @@ public:
 
 private:
     esp_err_t send_init_sequence();
+    static bool IRAM_ATTR on_trans_done_cb(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t* edata, void* user_ctx);
 
     Xl95x5* expander_ = nullptr;
     esp_lcd_dsi_bus_handle_t dsi_bus_ = nullptr;
     esp_lcd_panel_io_handle_t dbi_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
+    SemaphoreHandle_t trans_done_sem_ = nullptr;
 
     uint16_t* back_buf_ = nullptr;
     int width_ = 568;

@@ -14,13 +14,15 @@ constexpr const char* TAG = "power_gov";
 
 void PowerGovernor::apply_cpu_pm_policy(int max_mhz) {
 #if CONFIG_PM_ENABLE
+    // Valid ESP32-P4 rev 1.0 frequencies are 360 / 180 / 90 / 40 MHz
+    int valid_max = (max_mhz >= 300) ? 360 : ((max_mhz >= 150) ? 180 : 90);
     esp_pm_config_t pm_cfg = {};
-    pm_cfg.max_freq_mhz = max_mhz;
-    pm_cfg.min_freq_mhz = 40;
+    pm_cfg.max_freq_mhz = valid_max;
+    pm_cfg.min_freq_mhz = 90;
     pm_cfg.light_sleep_enable = false;
     esp_err_t err = esp_pm_configure(&pm_cfg);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "esp_pm_configure(%d MHz) failed: %s", max_mhz, esp_err_to_name(err));
+        ESP_LOGW(TAG, "esp_pm_configure(%d MHz) failed: %s", valid_max, esp_err_to_name(err));
     }
 #else
     (void)max_mhz;
@@ -28,8 +30,8 @@ void PowerGovernor::apply_cpu_pm_policy(int max_mhz) {
 }
 
 esp_err_t PowerGovernor::init_buses_and_safe_rails() {
-    // Start CPU at moderate frequency during boot to limit inrush
-    apply_cpu_pm_policy(160);
+    // Start CPU at moderate frequency during boot to limit inrush (180 MHz = 360/2)
+    apply_cpu_pm_policy(180);
 
     // 1. Main LP_I2C_NUM_0 (SDA=7, SCL=8): XL9535, BQ27220, GT9895, PCF8563
     i2c_master_bus_config_t main_cfg = {};
@@ -274,7 +276,7 @@ void PowerGovernor::tick() {
                     saved_brightness_ = std::max<uint8_t>(display_->brightness(), 40);
                     display_->set_brightness(32);
                 }
-                apply_cpu_pm_policy(160);
+                apply_cpu_pm_policy(180);
             }
         } else if (eco_v) {
             if (tier_ == PowerTier::kNormal) {
@@ -285,7 +287,7 @@ void PowerGovernor::tick() {
                     saved_brightness_ = display_->brightness();
                     if (display_->brightness() > 48) display_->set_brightness(48);
                 }
-                apply_cpu_pm_policy(240);
+                apply_cpu_pm_policy(180);
             }
         } else if (tier_ == PowerTier::kEcoThrottle &&
                    (t.charging || t.voltage_mv >= CONFIG_SDRLP_VBAT_ECO_MV + 100)) {

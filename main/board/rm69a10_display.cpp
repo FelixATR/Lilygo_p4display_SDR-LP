@@ -38,6 +38,19 @@ constexpr DcsInitCmd kRm69a10Init[] = {
 };
 }  // namespace
 
+bool IRAM_ATTR Rm69a10Display::on_trans_done_cb(esp_lcd_panel_handle_t panel,
+                                                esp_lcd_dpi_panel_event_data_t* edata,
+                                                void* user_ctx) {
+    (void)panel;
+    (void)edata;
+    auto* self = static_cast<Rm69a10Display*>(user_ctx);
+    BaseType_t woken = pdFALSE;
+    if (self && self->trans_done_sem_) {
+        xSemaphoreGiveFromISR(self->trans_done_sem_, &woken);
+    }
+    return woken == pdTRUE;
+}
+
 esp_err_t Rm69a10Display::send_init_sequence() {
     if (!dbi_io_) return ESP_ERR_INVALID_STATE;
     for (const auto& c : kRm69a10Init) {
@@ -120,6 +133,15 @@ esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_lcd_new_panel_dpi failed: %s", esp_err_to_name(err));
         return err;
+    }
+
+    // Synchronization semaphore so DMA2D frame copies never overlap
+    trans_done_sem_ = xSemaphoreCreateBinary();
+    if (trans_done_sem_) {
+        xSemaphoreGive(trans_done_sem_);
+        esp_lcd_dpi_panel_event_callbacks_t cbs = {};
+        cbs.on_color_trans_done = on_trans_done_cb;
+        esp_lcd_dpi_panel_register_event_callbacks(panel_, &cbs, this);
     }
 
     // Allocate aligned back buffer in PSRAM (~1.4 MB)
@@ -323,7 +345,16 @@ void Rm69a10Display::draw_text(int x, int y, const char* text, uint16_t fg, uint
 
 esp_err_t Rm69a10Display::present() {
     if (!panel_ || !back_buf_) return ESP_ERR_INVALID_STATE;
+    if (trans_done_sem_) {
+        if (xSemaphoreTake(trans_done_sem_, pdMS_TO_TICKS(100)) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
     const size_t fb_bytes = static_cast<size_t>(width_) * height_ * sizeof(uint16_t);
     esp_cache_msync(back_buf_, fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-    return esp_lcd_panel_draw_bitmap(panel_, 0, 0, width_, height_, back_buf_);
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel_, 0, 0, width_, height_, back_buf_);
+    if (err != ESP_OK && trans_done_sem_) {
+        xSemaphoreGive(trans_done_sem_);
+    }
+    return err;
 }

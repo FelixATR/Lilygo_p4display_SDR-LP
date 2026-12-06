@@ -233,7 +233,7 @@ bool PowerGovernor::has_headroom_for_radio(bool is_usb_sdr, char* reason_buf, si
         return false;
     }
     if (last_batt_.valid && !last_batt_.charging) {
-        uint16_t min_req = is_usb_sdr ? (CONFIG_SDRLP_VBAT_ECO_MV) : (CONFIG_SDRLP_VBAT_CRITICAL_MV + 50);
+        uint16_t min_req = is_usb_sdr ? (CONFIG_SDRLP_VBAT_ECO_MV) : (CONFIG_SDRLP_VBAT_CRITICAL_MV + 30);
         if (last_batt_.voltage_mv > 2000 && last_batt_.voltage_mv < min_req) {
             if (reason_buf) {
                 snprintf(reason_buf, reason_len, "Low VBAT (%u mV < %u mV)", last_batt_.voltage_mv, min_req);
@@ -326,8 +326,15 @@ void PowerGovernor::tick() {
                     if (display_->brightness() > 48) display_->request_brightness(48);
                 }
             }
+        } else if (tier_ == PowerTier::kBrownoutShield &&
+                   (t.charging || t.voltage_mv >= CONFIG_SDRLP_VBAT_CRITICAL_MV + 100)) {
+            tier_ = PowerTier::kNormal;
+            if (display_ && display_->is_ready()) {
+                display_->request_brightness(saved_brightness_);
+            }
+            snprintf(last_event_, sizeof(last_event_), "Shield cleared (%u mV)", t.voltage_mv);
         } else if (tier_ == PowerTier::kEcoThrottle &&
-                   (t.charging || t.voltage_mv >= CONFIG_SDRLP_VBAT_ECO_MV + 100)) {
+                   (t.charging || t.voltage_mv >= CONFIG_SDRLP_VBAT_ECO_MV + 80)) {
             tier_ = PowerTier::kNormal;
             if (display_ && display_->is_ready()) {
                 display_->request_brightness(saved_brightness_);

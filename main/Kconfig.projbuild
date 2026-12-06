@@ -18,16 +18,16 @@ menu "LilyGO T-Display-P4 Low-Power SDR"
 
     config SDRLP_VBAT_ECO_MV
         int "Eco-throttle battery threshold (mV)"
-        range 3300 3800
-        default 3500
+        range 3150 3800
+        default 3350
         help
             Below this battery voltage, the power governor dims the AMOLED,
             lowers UI refresh rate, and caps USB SDR sample rates.
 
     config SDRLP_VBAT_CRITICAL_MV
         int "Brownout-shield radio park threshold (mV)"
-        range 3150 3600
-        default 3350
+        range 3000 3500
+        default 3150
         help
             Below this battery voltage (or on a sharp >250 mV sag), the power
             governor mutes audio and parks the active radio to RADIO_OFF to

@@ -33,7 +33,6 @@ public:
     const char* status_text() const override { return status_; }
 
 private:
-    static void usb_daemon_task(void* arg);
     static void usb_client_task(void* arg);
     static void client_event_cb(const usb_host_client_event_msg_t* msg, void* arg);
     static void ctrl_xfer_cb(usb_transfer_t* xfer);
@@ -51,16 +50,14 @@ private:
     esp_err_t rtl_init_baseband();
     esp_err_t rtl_reset_buffer();
 
-    bool usb_installed_ = false;
     bool powered_ = false;
     std::atomic<bool> streaming_{false};
-    std::atomic<bool> usb_running_{false};
+    std::atomic<bool> client_running_{false};
     std::atomic<bool> dev_found_{false};
     uint8_t dev_addr_ = 0;
 
     usb_host_client_handle_t client_hdl_ = nullptr;
     usb_device_handle_t dev_hdl_ = nullptr;
-    TaskHandle_t daemon_task_ = nullptr;
     TaskHandle_t client_task_ = nullptr;
     SemaphoreHandle_t dev_ready_sem_ = nullptr;
     SemaphoreHandle_t ctrl_done_sem_ = nullptr;

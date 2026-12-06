@@ -1,4 +1,5 @@
 #include "radio/radio_rtlsdr.h"
+#include "radio/usb_host_mgr.h"
 #include "esp_log.h"
 #include <algorithm>
 #include <cstdio>
@@ -31,19 +32,6 @@ constexpr uint8_t kR82xxInitRegs[] = {
 constexpr size_t kBulkBufBytes = 16384;  // 8192 complex IQ samples per transfer
 }  // namespace
 
-void RadioRtlSdr::usb_daemon_task(void* arg) {
-    auto* self = static_cast<RadioRtlSdr*>(arg);
-    while (self->usb_running_.load()) {
-        uint32_t flags = 0;
-        usb_host_lib_handle_events(pdMS_TO_TICKS(50), &flags);
-        if (flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) {
-            usb_host_device_free_all();
-        }
-    }
-    self->daemon_task_ = nullptr;
-    vTaskDelete(nullptr);
-}
-
 void RadioRtlSdr::client_event_cb(const usb_host_client_event_msg_t* msg, void* arg) {
     auto* self = static_cast<RadioRtlSdr*>(arg);
     if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
@@ -59,9 +47,9 @@ void RadioRtlSdr::client_event_cb(const usb_host_client_event_msg_t* msg, void* 
 
 void RadioRtlSdr::usb_client_task(void* arg) {
     auto* self = static_cast<RadioRtlSdr*>(arg);
-    while (self->usb_running_.load()) {
+    while (self->client_running_.load()) {
         if (self->client_hdl_) {
-            usb_host_client_handle_events(self->client_hdl_, pdMS_TO_TICKS(40));
+            usb_host_client_handle_events(self->client_hdl_, pdMS_TO_TICKS(50));
         } else {
             vTaskDelay(pdMS_TO_TICKS(20));
         }
@@ -286,22 +274,15 @@ esp_err_t RadioRtlSdr::rtl_reset_buffer() {
 esp_err_t RadioRtlSdr::power_on() {
     if (powered_) return ESP_OK;
 
-    dev_ready_sem_ = xSemaphoreCreateBinary();
-    ctrl_done_sem_ = xSemaphoreCreateBinary();
-    dev_found_.store(false);
-
-    usb_host_config_t host_cfg = {};
-    host_cfg.skip_phy_setup = false;
-    host_cfg.intr_flags = ESP_INTR_FLAG_LEVEL1;
-    esp_err_t err = usb_host_install(&host_cfg);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+    esp_err_t err = UsbHostMgr::ensure_installed();
+    if (err != ESP_OK) {
         snprintf(status_, sizeof(status_), "USB Host install failed");
         return err;
     }
-    usb_installed_ = true;
-    usb_running_.store(true);
 
-    xTaskCreatePinnedToCore(usb_daemon_task, "rtl_usb_d", 6144, this, 5, &daemon_task_, 1);
+    dev_ready_sem_ = xSemaphoreCreateBinary();
+    ctrl_done_sem_ = xSemaphoreCreateBinary();
+    dev_found_.store(false);
 
     usb_host_client_config_t cli_cfg = {};
     cli_cfg.is_synchronous = false;
@@ -315,10 +296,16 @@ esp_err_t RadioRtlSdr::power_on() {
         return err;
     }
 
+    client_running_.store(true);
     xTaskCreatePinnedToCore(usb_client_task, "rtl_usb_c", 8192, this, 5, &client_task_, 1);
 
-    // Wait up to 2.5 s for RTL-SDR enumeration (handles V1.0 missing VBUS cleanly!)
-    if (xSemaphoreTake(dev_ready_sem_, pdMS_TO_TICKS(2500)) != pdTRUE || !dev_found_.load()) {
+    // Check already-enumerated devices first, otherwise wait briefly (800 ms) so UI stays snappy!
+    uint8_t addr_list[4] = {};
+    int num_devs = 0;
+    if (usb_host_device_addr_list_fill(4, addr_list, &num_devs) == ESP_OK && num_devs > 0) {
+        dev_addr_ = addr_list[0];
+        dev_found_.store(true);
+    } else if (xSemaphoreTake(dev_ready_sem_, pdMS_TO_TICKS(800)) != pdTRUE || !dev_found_.load()) {
         power_off();
         snprintf(status_, sizeof(status_), "No RTL-SDR found (V1.0 needs 5V on P4 USB-C)");
         ESP_LOGW(TAG, "%s", status_);
@@ -370,11 +357,7 @@ esp_err_t RadioRtlSdr::power_off() {
         dev_hdl_ = nullptr;
     }
 
-    // Order matters for ESP-IDF USB Host teardown:
-    // 1) Stop client task & deregister client while daemon is still running so
-    //    daemon receives USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS and frees devices.
-    // 2) Then stop daemon task and call usb_host_uninstall().
-    usb_running_.store(false);
+    client_running_.store(false);
     if (client_hdl_) {
         usb_host_client_unblock(client_hdl_);
     }
@@ -384,15 +367,6 @@ esp_err_t RadioRtlSdr::power_off() {
     if (client_hdl_) {
         usb_host_client_deregister(client_hdl_);
         client_hdl_ = nullptr;
-    }
-    for (int i = 0; i < 40 && daemon_task_; ++i) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    if (usb_installed_) {
-        usb_host_device_free_all();
-        if (usb_host_uninstall() == ESP_OK) {
-            usb_installed_ = false;
-        }
     }
     if (dev_ready_sem_) { vSemaphoreDelete(dev_ready_sem_); dev_ready_sem_ = nullptr; }
     if (ctrl_done_sem_) { vSemaphoreDelete(ctrl_done_sem_); ctrl_done_sem_ = nullptr; }

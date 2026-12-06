@@ -14,6 +14,7 @@ idf_component_register(
         "radio/radio_lora.cpp"
         "radio/radio_cc1101.cpp"
         "radio/radio_nrf24.cpp"
+        "radio/usb_host_mgr.cpp"
         "radio/radio_rtlsdr.cpp"
         "radio/radio_hackrf.cpp"
         "dsp/fft_waterfall.cpp"

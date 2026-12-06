@@ -40,7 +40,8 @@ struct UiContext {
     RadioDataCallback rx_dispatch_cb;
 };
 
-// True-black AMOLED SDR UI optimized for minimum pixel current on battery.
+// True-black AMOLED SDR UI with automatic Landscape (1232x568 when keyboard docked)
+// and Portrait (568x1232) layouts. Press F11 to cycle rotation anytime.
 class UiApp {
 public:
     void init(const UiContext& ctx);
@@ -51,38 +52,48 @@ public:
     bool digital_is_p25() const { return digital_is_p25_; }
 
 private:
-    struct ButtonRect {
-        int x, y, w, h;
-        bool hit(int px, int py) const {
-            return px >= x && px < (x + w) && py >= y && py < (y + h);
-        }
-    };
-
     void handle_key(const KeyEvent& ev);
-    void handle_touch(int x, int y);
+    void handle_touch(int lx, int ly);
+    void handle_touch_landscape(int x, int y);
+    void handle_touch_portrait(int x, int y);
+
     void switch_radio(RadioId id);
     void tune_by_steps(int delta_steps);
     void toggle_audio();
     void cycle_brightness();
     void cycle_kbd_backlight();
+    void cycle_rotation();
     void trigger_subghz_capture();
 
-    void draw_header();
-    void draw_radio_bar();
-    void draw_mode_tabs();
-    void draw_spectrum_view();
-    void draw_adsb_view();
-    void draw_digital_view();
-    void draw_subghz_view();
-    void draw_power_view();
-    void draw_footer();
+    // Landscape (1232x568) renderers
+    void render_landscape();
+    void draw_land_header();
+    void draw_land_bars();
+    void draw_land_spectrum();
+    void draw_land_adsb();
+    void draw_land_digital();
+    void draw_land_subghz();
+    void draw_land_power();
+    void draw_land_footer();
+
+    // Portrait (568x1232) renderers
+    void render_portrait();
+    void draw_port_header();
+    void draw_port_radio_bar();
+    void draw_port_mode_tabs();
+    void draw_port_spectrum();
+    void draw_port_adsb();
+    void draw_port_digital();
+    void draw_port_subghz();
+    void draw_port_power();
+    void draw_port_footer();
 
     UiContext ctx_;
     UiMode mode_ = UiMode::kSpectrum;
     bool digital_is_p25_ = false;
-    uint32_t tune_step_hz_ = 100000;  // 100 kHz default
+    uint32_t tune_step_hz_ = 100000;
     bool touch_was_down_ = false;
-    char toast_[96] = "Booted in Standby (All Radios OFF). Pick a radio above.";
+    char toast_[96] = "Standby (All Radios OFF). F1-F5: Radio, F11: Rotate.";
 
     float spec_buf_[FftWaterfall::kBins] = {};
     uint16_t wf_row_buf_[FftWaterfall::kBins] = {};

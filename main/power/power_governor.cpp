@@ -13,20 +13,9 @@ constexpr const char* TAG = "power_gov";
 }  // namespace
 
 void PowerGovernor::apply_cpu_pm_policy(int max_mhz) {
-#if CONFIG_PM_ENABLE
-    // Valid ESP32-P4 rev 1.0 frequencies are 360 / 180 / 90 / 40 MHz
-    int valid_max = (max_mhz >= 300) ? 360 : ((max_mhz >= 150) ? 180 : 90);
-    esp_pm_config_t pm_cfg = {};
-    pm_cfg.max_freq_mhz = valid_max;
-    pm_cfg.min_freq_mhz = 90;
-    pm_cfg.light_sleep_enable = false;
-    esp_err_t err = esp_pm_configure(&pm_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "esp_pm_configure(%d MHz) failed: %s", valid_max, esp_err_to_name(err));
-    }
-#else
+    // Dynamic CPU frequency scaling is intentionally disabled while MIPI-DSI + 200MHz PSRAM
+    // is active to prevent PLL/DPI scanout glitches on battery transitions.
     (void)max_mhz;
-#endif
 }
 
 esp_err_t PowerGovernor::init_buses_and_safe_rails() {
@@ -217,9 +206,8 @@ void PowerGovernor::clear_shield_if_recovered() {
     if (!last_batt_.valid || last_batt_.voltage_mv >= CONFIG_SDRLP_VBAT_CRITICAL_MV + 120 || last_batt_.charging) {
         tier_ = PowerTier::kNormal;
         if (display_ && display_->is_ready()) {
-            display_->ramp_brightness(saved_brightness_, 10, 10);
+            display_->request_brightness(saved_brightness_);
         }
-        apply_cpu_pm_policy(360);
         snprintf(last_event_, sizeof(last_event_), "Power normal (%u mV)", last_batt_.voltage_mv);
     }
 }
@@ -230,7 +218,8 @@ void PowerGovernor::tick() {
     if (host_xl_.is_ready() && host_xl_.verify_and_heal(&healed) == ESP_OK && healed) {
         rails_.expander_heals++;
         if (display_ && display_->is_ready()) {
-            display_->reinit_panel_commands();
+            // Defer DBI panel re-init to ui_loop (NEVER touch MIPI-DSI from pwr_gov!)
+            display_->request_reinit();
         }
         snprintf(last_event_, sizeof(last_event_), "Healed XL9535 expander glitch (#%lu)",
                  static_cast<unsigned long>(rails_.expander_heals));
@@ -254,11 +243,12 @@ void PowerGovernor::tick() {
             if (draw > peak_discharge_ma_) peak_discharge_ma_ = draw;
         }
 
-        // Sudden sag detector (> 260 mV drop in one 500 ms tick while discharging)
+        // Only detect sharp sag when ALREADY on battery (never on normal USB-unplug step!)
         int32_t dv = (prev_voltage_mv_ > 2500)
                          ? (static_cast<int32_t>(prev_voltage_mv_) - static_cast<int32_t>(t.voltage_mv))
                          : 0;
-        const bool sharp_sag = (!t.charging && dv > 260 && t.voltage_mv < 3650);
+        const bool steady_batt = (!prev_charging_ && !t.charging);
+        const bool sharp_sag = (steady_batt && dv > 260 && t.voltage_mv < 3550);
         const bool critical_v = (!t.charging && t.voltage_mv < CONFIG_SDRLP_VBAT_CRITICAL_MV);
         const bool eco_v = (!t.charging && t.voltage_mv < CONFIG_SDRLP_VBAT_ECO_MV);
 
@@ -274,9 +264,8 @@ void PowerGovernor::tick() {
                 if (park_cb_) park_cb_(last_event_);
                 if (display_ && display_->is_ready()) {
                     saved_brightness_ = std::max<uint8_t>(display_->brightness(), 40);
-                    display_->set_brightness(32);
+                    display_->request_brightness(32);
                 }
-                apply_cpu_pm_policy(180);
             }
         } else if (eco_v) {
             if (tier_ == PowerTier::kNormal) {
@@ -285,20 +274,19 @@ void PowerGovernor::tick() {
                 ESP_LOGI(TAG, "%s", last_event_);
                 if (display_ && display_->is_ready()) {
                     saved_brightness_ = display_->brightness();
-                    if (display_->brightness() > 48) display_->set_brightness(48);
+                    if (display_->brightness() > 48) display_->request_brightness(48);
                 }
-                apply_cpu_pm_policy(180);
             }
         } else if (tier_ == PowerTier::kEcoThrottle &&
                    (t.charging || t.voltage_mv >= CONFIG_SDRLP_VBAT_ECO_MV + 100)) {
             tier_ = PowerTier::kNormal;
             if (display_ && display_->is_ready()) {
-                display_->ramp_brightness(saved_brightness_, 10, 10);
+                display_->request_brightness(saved_brightness_);
             }
-            apply_cpu_pm_policy(360);
             snprintf(last_event_, sizeof(last_event_), "Power recovered (%u mV)", t.voltage_mv);
         }
         prev_voltage_mv_ = t.voltage_mv;
+        prev_charging_ = t.charging;
     }
 
     last_batt_ = t;

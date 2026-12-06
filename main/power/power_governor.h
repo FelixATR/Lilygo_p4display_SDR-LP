@@ -91,6 +91,7 @@ private:
 
     BatteryTelemetry last_batt_;
     uint16_t prev_voltage_mv_ = 0;
+    bool prev_charging_ = true;
     uint16_t min_voltage_mv_ = 5000;
     uint16_t peak_discharge_ma_ = 0;
     PowerTier tier_ = PowerTier::kNormal;

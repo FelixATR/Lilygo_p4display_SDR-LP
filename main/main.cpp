@@ -116,15 +116,20 @@ extern "C" void app_main(void) {
     g_power.init_internal_ldos();
     vTaskDelay(pdMS_TO_TICKS(40));
 
-    // Stage 3: RM69A10 4.1" AMOLED bringup at brightness 0 -> true-black frame -> smooth ramp
-    g_display.init(g_power.host_expander(), CONFIG_SDRLP_DEFAULT_BRIGHTNESS);
+    // Stage 3: Probe Keyboard Expansion FIRST so we automatically boot in Landscape when docked!
+    bool keyboard_docked = false;
+    if (g_power.init_keyboard_expander() == ESP_OK) {
+        keyboard_docked = (g_kbd.init(g_power.i2c_kbd(), g_power.kbd_expander()) == ESP_OK);
+    }
+    DisplayRotation initial_rot = keyboard_docked ? DisplayRotation::kLandscapeCw
+                                                  : DisplayRotation::kPortrait;
+
+    // Stage 4: RM69A10 4.1" AMOLED bringup (zero-copy @ 48 MHz DPI, brightness 0 -> smooth ramp)
+    g_display.init(g_power.host_expander(), CONFIG_SDRLP_DEFAULT_BRIGHTNESS, initial_rot);
     vTaskDelay(pdMS_TO_TICKS(40));
 
-    // Stage 4: Capacitive Touch (GT9895) + Keyboard Expansion (XL9555 + TCA8418, backlight 0%, T-MixRF OFF)
+    // Stage 5: Capacitive Touch (GT9895)
     g_touch.init(g_power.i2c_main(), g_power.host_expander(), p4_pins::kAddrGt9895);
-    if (g_power.init_keyboard_expander() == ESP_OK) {
-        g_kbd.init(g_power.i2c_kbd(), g_power.kbd_expander());
-    }
 
     // Stage 5: Attach power-gated Audio & SD (both remain HARD OFF until user uses them!)
     g_audio.attach(g_power.i2c_aux(), g_power.host_expander());

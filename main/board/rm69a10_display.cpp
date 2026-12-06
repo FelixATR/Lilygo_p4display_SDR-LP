@@ -3,7 +3,6 @@
 #include "ui/font8x12.h"
 
 #include "esp_cache.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -31,24 +30,25 @@ constexpr DcsInitCmd kRm69a10Init[] = {
     {0x31, {0x00, 0x03, 0x02, 0x34}, 4, 0},
     {0x30, {0x00, 0x00, 0x04, 0xCF}, 4, 0},
     {0x12, {0x00}, 1, 0},
-    {0x35, {0x00}, 1, 0},                    // TE on
-    {0x51, {0x00}, 1, 0},                    // Start at brightness 0 (zero inrush!)
+    {0x35, {0x00}, 1, 0},
+    {0x51, {0x00}, 1, 0},                    // Brightness 0 at bringup (zero inrush)
     {0x11, {0x00}, 0, 120},                  // SLPOUT + 120 ms settle
     {0x29, {0x00}, 0, 20},                   // DISPON
 };
 }  // namespace
 
-bool IRAM_ATTR Rm69a10Display::on_trans_done_cb(esp_lcd_panel_handle_t panel,
-                                                esp_lcd_dpi_panel_event_data_t* edata,
-                                                void* user_ctx) {
-    (void)panel;
-    (void)edata;
-    auto* self = static_cast<Rm69a10Display*>(user_ctx);
-    BaseType_t woken = pdFALSE;
-    if (self && self->trans_done_sem_) {
-        xSemaphoreGiveFromISR(self->trans_done_sem_, &woken);
+void Rm69a10Display::map_touch(int px, int py, int* lx, int* ly) const {
+    int out_x = px;
+    int out_y = py;
+    if (rotation_ == DisplayRotation::kLandscapeCw) {
+        out_x = (native_h_ - 1) - py;
+        out_y = px;
+    } else if (rotation_ == DisplayRotation::kLandscapeCcw) {
+        out_x = py;
+        out_y = (native_w_ - 1) - px;
     }
-    return woken == pdTRUE;
+    if (lx) *lx = std::clamp(out_x, 0, width() - 1);
+    if (ly) *ly = std::clamp(out_y, 0, height() - 1);
 }
 
 esp_err_t Rm69a10Display::send_init_sequence() {
@@ -68,10 +68,11 @@ esp_err_t Rm69a10Display::send_init_sequence() {
     return ESP_OK;
 }
 
-esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness) {
+esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness, DisplayRotation rot) {
     expander_ = host_expander;
-    width_ = p4_pins::kDisplayWidth;
-    height_ = p4_pins::kDisplayHeight;
+    native_w_ = p4_pins::kDisplayWidth;
+    native_h_ = p4_pins::kDisplayHeight;
+    rotation_ = rot;
 
     // Hardware reset via XL9535 IO2 (active LOW)
     if (expander_ && expander_->is_ready()) {
@@ -106,28 +107,27 @@ esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness)
         return err;
     }
 
-    // Read panel chip ID (expected 0x01 for RM69A10)
     uint8_t chip_id = 0;
     if (esp_lcd_panel_io_rx_param(dbi_io_, 0xA1, &chip_id, 1) == ESP_OK) {
         ESP_LOGI(TAG, "RM69A10 chip ID: 0x%02X", chip_id);
     }
 
-    // 3. DPI Video Panel (2 framebuffers in PSRAM, RGB565)
+    // 3. Zero-copy DPI Video Panel (1 framebuffer in 200 MHz PSRAM @ 48 MHz DPI clock)
     esp_lcd_dpi_panel_config_t dpi_cfg = {};
     dpi_cfg.virtual_channel = 0;
     dpi_cfg.dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
     dpi_cfg.dpi_clock_freq_mhz = p4_pins::kDisplayDpiClkMhz;
     dpi_cfg.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
-    dpi_cfg.num_fbs = 2;
-    dpi_cfg.video_timing.h_size = width_;
-    dpi_cfg.video_timing.v_size = height_;
+    dpi_cfg.num_fbs = 1;
+    dpi_cfg.video_timing.h_size = native_w_;
+    dpi_cfg.video_timing.v_size = native_h_;
     dpi_cfg.video_timing.hsync_pulse_width = p4_pins::kDisplayHsync;
     dpi_cfg.video_timing.hsync_back_porch = p4_pins::kDisplayHbp;
     dpi_cfg.video_timing.hsync_front_porch = p4_pins::kDisplayHfp;
     dpi_cfg.video_timing.vsync_pulse_width = p4_pins::kDisplayVsync;
     dpi_cfg.video_timing.vsync_back_porch = p4_pins::kDisplayVbp;
     dpi_cfg.video_timing.vsync_front_porch = p4_pins::kDisplayVfp;
-    dpi_cfg.flags.use_dma2d = true;
+    dpi_cfg.flags.use_dma2d = false;
 
     err = esp_lcd_new_panel_dpi(dsi_bus_, &dpi_cfg, &panel_);
     if (err != ESP_OK) {
@@ -135,26 +135,18 @@ esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness)
         return err;
     }
 
-    // Synchronization semaphore so DMA2D frame copies never overlap
-    trans_done_sem_ = xSemaphoreCreateBinary();
-    if (trans_done_sem_) {
-        xSemaphoreGive(trans_done_sem_);
-        esp_lcd_dpi_panel_event_callbacks_t cbs = {};
-        cbs.on_color_trans_done = on_trans_done_cb;
-        esp_lcd_dpi_panel_register_event_callbacks(panel_, &cbs, this);
-    }
-
-    // Allocate aligned back buffer in PSRAM (~1.4 MB)
-    const size_t fb_bytes = static_cast<size_t>(width_) * height_ * sizeof(uint16_t);
-    back_buf_ = static_cast<uint16_t*>(
-        heap_caps_aligned_alloc(128, fb_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!back_buf_) {
-        ESP_LOGE(TAG, "Failed to allocate %u byte PSRAM back buffer", static_cast<unsigned>(fb_bytes));
+    // Grab zero-copy pointer to DPI panel's direct PSRAM scanout framebuffer
+    void* raw_fb = nullptr;
+    err = esp_lcd_dpi_panel_get_frame_buffer(panel_, 1, &raw_fb);
+    if (err != ESP_OK || !raw_fb) {
+        ESP_LOGE(TAG, "esp_lcd_dpi_panel_get_frame_buffer failed: %s", esp_err_to_name(err));
         return ESP_ERR_NO_MEM;
     }
+    fb_ = static_cast<uint16_t*>(raw_fb);
 
-    // Clear to true black BEFORE turning panel on (0 AMOLED pixel current at bringup!)
+    // Clear framebuffer to true black BEFORE turning panel on
     clear(color::kBlack);
+    present();
 
     err = send_init_sequence();
     if (err != ESP_OK) return err;
@@ -165,16 +157,22 @@ esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness)
         return err;
     }
 
-    // Push initial black frame before ramping brightness
-    present();
     vTaskDelay(pdMS_TO_TICKS(30));
-
-    // Smoothly ramp AMOLED brightness to target (prevents inrush spike)
     ramp_brightness(target_brightness, 8, 12);
 
-    ESP_LOGI(TAG, "RM69A10 4.1\" AMOLED (%dx%d) online at brightness %u/255",
-             width_, height_, brightness_);
+    ESP_LOGI(TAG, "RM69A10 4.1\" AMOLED (%dx%d logical, %d MHz DPI, zero-copy) online at bri %u/255",
+             width(), height(), p4_pins::kDisplayDpiClkMhz, brightness_);
     return ESP_OK;
+}
+
+void Rm69a10Display::service_pending_commands() {
+    if (pending_reinit_.exchange(false)) {
+        reinit_panel_commands();
+    }
+    int pb = pending_brightness_.exchange(-1);
+    if (pb >= 0 && pb <= 255) {
+        set_brightness(static_cast<uint8_t>(pb));
+    }
 }
 
 esp_err_t Rm69a10Display::reinit_panel_commands() {
@@ -205,11 +203,8 @@ esp_err_t Rm69a10Display::ramp_brightness(uint8_t target, uint8_t step, uint32_t
     if (step == 0) step = 1;
     int cur = brightness_;
     while (cur != target) {
-        if (cur < target) {
-            cur = std::min<int>(target, cur + step);
-        } else {
-            cur = std::max<int>(target, cur - step);
-        }
+        if (cur < target) cur = std::min<int>(target, cur + step);
+        else              cur = std::max<int>(target, cur - step);
         esp_err_t err = set_brightness(static_cast<uint8_t>(cur));
         if (err != ESP_OK) return err;
         vTaskDelay(pdMS_TO_TICKS(step_ms));
@@ -230,35 +225,47 @@ esp_err_t Rm69a10Display::set_display_on(bool on) {
 }
 
 void Rm69a10Display::clear(uint16_t c) {
-    if (!back_buf_) return;
+    if (!fb_) return;
+    const size_t total = static_cast<size_t>(native_w_) * native_h_;
     if (c == 0) {
-        std::memset(back_buf_, 0, static_cast<size_t>(width_) * height_ * sizeof(uint16_t));
+        std::memset(fb_, 0, total * sizeof(uint16_t));
     } else {
-        const size_t total = static_cast<size_t>(width_) * height_;
-        for (size_t i = 0; i < total; ++i) back_buf_[i] = c;
+        for (size_t i = 0; i < total; ++i) fb_[i] = c;
     }
 }
 
 void Rm69a10Display::draw_pixel(int x, int y, uint16_t c) {
-    if (!back_buf_ || x < 0 || x >= width_ || y < 0 || y >= height_) return;
-    back_buf_[y * width_ + x] = c;
+    if (!fb_ || x < 0 || x >= width() || y < 0 || y >= height()) return;
+    fb_[fb_index(x, y)] = c;
 }
 
 void Rm69a10Display::fill_rect(int x, int y, int w, int h, uint16_t c) {
-    if (!back_buf_ || w <= 0 || h <= 0) return;
+    if (!fb_ || w <= 0 || h <= 0) return;
     int x0 = std::max(0, x);
     int y0 = std::max(0, y);
-    int x1 = std::min(width_, x + w);
-    int y1 = std::min(height_, y + h);
+    int x1 = std::min(width(), x + w);
+    int y1 = std::min(height(), y + h);
     if (x0 >= x1 || y0 >= y1) return;
 
-    const int rw = x1 - x0;
-    for (int row = y0; row < y1; ++row) {
-        uint16_t* dst = back_buf_ + row * width_ + x0;
-        if (c == 0) {
-            std::memset(dst, 0, static_cast<size_t>(rw) * sizeof(uint16_t));
-        } else {
-            for (int col = 0; col < rw; ++col) dst[col] = c;
+    if (rotation_ == DisplayRotation::kPortrait) {
+        const int rw = x1 - x0;
+        for (int row = y0; row < y1; ++row) {
+            uint16_t* dst = fb_ + row * native_w_ + x0;
+            if (c == 0) std::memset(dst, 0, static_cast<size_t>(rw) * sizeof(uint16_t));
+            else for (int col = 0; col < rw; ++col) dst[col] = c;
+        }
+    } else {
+        // In landscape, logical columns map to contiguous native rows!
+        for (int col = x0; col < x1; ++col) {
+            int native_row = (rotation_ == DisplayRotation::kLandscapeCw)
+                                 ? (native_h_ - 1 - col)
+                                 : col;
+            uint16_t* row_ptr = fb_ + static_cast<size_t>(native_row) * native_w_;
+            if (rotation_ == DisplayRotation::kLandscapeCw) {
+                for (int ly = y0; ly < y1; ++ly) row_ptr[ly] = c;
+            } else {
+                for (int ly = y0; ly < y1; ++ly) row_ptr[native_w_ - 1 - ly] = c;
+            }
         }
     }
 }
@@ -272,20 +279,17 @@ void Rm69a10Display::draw_rect(int x, int y, int w, int h, uint16_t c) {
 }
 
 void Rm69a10Display::draw_hline(int x, int y, int w, uint16_t c) {
-    if (!back_buf_ || y < 0 || y >= height_ || w <= 0) return;
+    if (!fb_ || y < 0 || y >= height() || w <= 0) return;
     int x0 = std::max(0, x);
-    int x1 = std::min(width_, x + w);
-    uint16_t* dst = back_buf_ + y * width_ + x0;
-    for (int i = 0; i < x1 - x0; ++i) dst[i] = c;
+    int x1 = std::min(width(), x + w);
+    for (int col = x0; col < x1; ++col) fb_[fb_index(col, y)] = c;
 }
 
 void Rm69a10Display::draw_vline(int x, int y, int h, uint16_t c) {
-    if (!back_buf_ || x < 0 || x >= width_ || h <= 0) return;
+    if (!fb_ || x < 0 || x >= width() || h <= 0) return;
     int y0 = std::max(0, y);
-    int y1 = std::min(height_, y + h);
-    for (int row = y0; row < y1; ++row) {
-        back_buf_[row * width_ + x] = c;
-    }
+    int y1 = std::min(height(), y + h);
+    for (int row = y0; row < y1; ++row) fb_[fb_index(x, row)] = c;
 }
 
 void Rm69a10Display::draw_line(int x0, int y0, int x1, int y1, uint16_t c) {
@@ -311,17 +315,11 @@ void Rm69a10Display::draw_char(int x, int y, char ch, uint16_t fg, uint16_t bg, 
         for (int col = 0; col < 8; ++col) {
             bool on = (bits & (0x80 >> col)) != 0;
             if (on) {
-                if (scale == 1) {
-                    draw_pixel(x + col, y + row, fg);
-                } else {
-                    fill_rect(x + col * scale, y + row * scale, scale, scale, fg);
-                }
+                if (scale == 1) draw_pixel(x + col, y + row, fg);
+                else            fill_rect(x + col * scale, y + row * scale, scale, scale, fg);
             } else if (!transparent_bg) {
-                if (scale == 1) {
-                    draw_pixel(x + col, y + row, bg);
-                } else {
-                    fill_rect(x + col * scale, y + row * scale, scale, scale, bg);
-                }
+                if (scale == 1) draw_pixel(x + col, y + row, bg);
+                else            fill_rect(x + col * scale, y + row * scale, scale, scale, bg);
             }
         }
     }
@@ -344,17 +342,8 @@ void Rm69a10Display::draw_text(int x, int y, const char* text, uint16_t fg, uint
 }
 
 esp_err_t Rm69a10Display::present() {
-    if (!panel_ || !back_buf_) return ESP_ERR_INVALID_STATE;
-    if (trans_done_sem_) {
-        if (xSemaphoreTake(trans_done_sem_, pdMS_TO_TICKS(100)) != pdTRUE) {
-            return ESP_ERR_TIMEOUT;
-        }
-    }
-    const size_t fb_bytes = static_cast<size_t>(width_) * height_ * sizeof(uint16_t);
-    esp_cache_msync(back_buf_, fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-    esp_err_t err = esp_lcd_panel_draw_bitmap(panel_, 0, 0, width_, height_, back_buf_);
-    if (err != ESP_OK && trans_done_sem_) {
-        xSemaphoreGive(trans_done_sem_);
-    }
-    return err;
+    if (!fb_) return ESP_ERR_INVALID_STATE;
+    // Flush D-cache to PSRAM so MIPI-DSI DPI DMA scans out the updated pixels cleanly
+    const size_t fb_bytes = static_cast<size_t>(native_w_) * native_h_ * sizeof(uint16_t);
+    return esp_cache_msync(fb_, fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }

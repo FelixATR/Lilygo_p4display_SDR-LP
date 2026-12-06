@@ -6,17 +6,20 @@
 #include <cstring>
 
 namespace {
-// Rounded AMOLED corner horizontal margin (panel corner radius = 72 px)
-constexpr int kPadX = 28;
+// AMOLED rounded corner safe insets (panel physical corner radius = 72 px!)
+// Top header (y < 60) and bottom footer (y > 508) use kCornerPadX = 80 px on left & right.
+// Middle band (straight glass edges) uses kPadX = 24 px.
+constexpr int kCornerPadX = 80;
+constexpr int kPadX       = 24;
 
 // Landscape geometry (1232 x 568)
 constexpr int kLW = 1232;
 constexpr int kLH = 568;
-constexpr int kLHeaderH = 44;
-constexpr int kLBarY    = 48;
+constexpr int kLHeaderH = 48;
+constexpr int kLBarY    = 52;
 constexpr int kLBarH    = 44;
-constexpr int kLBodyY   = 98;
-constexpr int kLFooterY = 526;
+constexpr int kLBodyY   = 100;
+constexpr int kLFooterY = 520;
 
 // Portrait geometry (568 x 1232)
 constexpr int kPW = 568;
@@ -219,8 +222,8 @@ void UiApp::handle_touch(int lx, int ly) {
 }
 
 void UiApp::handle_touch_landscape(int x, int y) {
-    // Top bar ROT button on far right
-    if (y < kLHeaderH && x >= kLW - 140) {
+    // Top bar ROT button inset inside the top-right rounded corner
+    if (y < kLHeaderH && x >= kLW - kCornerPadX - 110 && x <= kLW - kCornerPadX) {
         cycle_rotation();
         return;
     }
@@ -243,10 +246,10 @@ void UiApp::handle_touch_landscape(int x, int y) {
     if (x >= 918 && x <= kLW - kPadX) {
         if (mode_ == UiMode::kSpectrum) {
             bool left_col = (x < 1060);
-            if (y >= 260 && y < 320) {
+            if (y >= 254 && y < 314) {
                 if (left_col) tune_by_steps(-1);
                 else          tune_by_steps(+1);
-            } else if (y >= 328 && y < 388) {
+            } else if (y >= 318 && y < 378) {
                 if (left_col) {
                     tune_step_hz_ = (tune_step_hz_ == 10000) ? 100000 :
                                     (tune_step_hz_ == 100000) ? 1000000 : 10000;
@@ -254,7 +257,7 @@ void UiApp::handle_touch_landscape(int x, int y) {
                 } else {
                     toggle_audio();
                 }
-            } else if (y >= 396 && y < 456) {
+            } else if (y >= 382 && y < 442) {
                 if (left_col && ctx_.demod) {
                     AnalogMod m = ctx_.demod->mode();
                     ctx_.demod->set_mode(m == AnalogMod::kWfm ? AnalogMod::kNfm :
@@ -262,7 +265,7 @@ void UiApp::handle_touch_landscape(int x, int y) {
                 } else {
                     cycle_brightness();
                 }
-            } else if (y >= 464 && y < 520 && ctx_.arbiter) {
+            } else if (y >= 446 && y < 508 && ctx_.arbiter) {
                 ctx_.arbiter->set_gain_db(left_col ? std::max(0, ctx_.arbiter->gain_db() - 4)
                                                    : std::min(49, ctx_.arbiter->gain_db() + 4));
             }
@@ -364,7 +367,7 @@ void UiApp::poll_inputs() {
 
 void UiApp::draw_land_header() {
     auto* d = ctx_.display;
-    d->draw_hline(kPadX, kLHeaderH - 1, kLW - 2 * kPadX, color::kGrid);
+    d->draw_hline(kCornerPadX, kLHeaderH - 1, kLW - 2 * kCornerPadX, color::kGrid);
 
     BatteryTelemetry b = ctx_.power ? ctx_.power->telemetry() : BatteryTelemetry{};
     PowerTier tier = ctx_.power ? ctx_.power->tier() : PowerTier::kNormal;
@@ -373,14 +376,14 @@ void UiApp::draw_land_header() {
     const char* tier_str = (tier == PowerTier::kNormal) ? "NORM" :
                            (tier == PowerTier::kEcoThrottle ? "ECO" : "SHLD");
 
-    d->draw_text(kPadX, 10, "P4 SDR-LP", color::kCyan, color::kBlack, 2);
-    d->draw_rect(192, 8, 84, 28, tier_col);
-    d->draw_text(202, 11, tier_str, tier_col, color::kBlack, 2);
+    d->draw_text(kCornerPadX, 12, "P4 SDR-LP", color::kCyan, color::kBlack, 2);
+    d->draw_rect(kCornerPadX + 156, 10, 82, 28, tier_col);
+    d->draw_text(kCornerPadX + 165, 13, tier_str, tier_col, color::kBlack, 2);
 
     char bstr[96];
     bool aud = ctx_.audio && ctx_.audio->is_enabled();
     if (b.valid) {
-        snprintf(bstr, sizeof(bstr), "%u.%02uV %+dmA (%+ldmW) %u%%  AUD:%s  BRI:%u%%",
+        snprintf(bstr, sizeof(bstr), "%u.%02uV %+dmA (%+ldmW) %u%% AUD:%s BRI:%u%%",
                  b.voltage_mv / 1000, (b.voltage_mv % 1000) / 10,
                  b.current_ma, static_cast<long>(b.power_mw), b.soc_percent,
                  aud ? "ON" : "OFF",
@@ -390,10 +393,11 @@ void UiApp::draw_land_header() {
                  aud ? "ON" : "OFF",
                  static_cast<unsigned>((d->brightness() * 100U) / 255U));
     }
-    d->draw_text(294, 11, bstr, tier_col, color::kBlack, 2);
+    d->draw_text(kCornerPadX + 252, 13, bstr, tier_col, color::kBlack, 2);
 
-    d->draw_rect(kLW - kPadX - 96, 8, 96, 28, color::kMidGray);
-    d->draw_text(kLW - kPadX - 88, 11, "F11:ROT", color::kLightGray, color::kBlack, 1);
+    int rot_x = kLW - kCornerPadX - 96;
+    d->draw_rect(rot_x, 10, 96, 28, color::kMidGray);
+    d->draw_text(rot_x + 12, 16, "F11:ROT", color::kLightGray, color::kBlack, 1);
 }
 
 void UiApp::draw_land_bars() {
@@ -452,7 +456,8 @@ void UiApp::draw_land_spectrum() {
         prev_x = px; prev_y = py;
     }
 
-    const int wx = kPadX, wy = 278, ww = 876, wh = 240;
+    // Bottom-left waterfall/controls stay safely clear of rounded bottom corners (y <= 514)
+    const int wx = kPadX, wy = 278, ww = 876, wh = 236;
     d->draw_rect(wx, wy, ww, wh, color::kGrid);
     if (ctx_.fft) {
         const int draw_rows = std::min(FftWaterfall::kWaterfallRows, (wh - 4) / 2);
@@ -491,7 +496,7 @@ void UiApp::draw_land_spectrum() {
         {"GAIN -", "GAIN +"},
     };
     for (int r = 0; r < 4; ++r) {
-        int by = 260 + r * 66;
+        int by = 254 + r * 64;
         d->draw_rect(rx,       by, 138, 56, r < 2 ? color::kCyan : color::kMidGray);
         d->draw_text(rx + 12,  by + 16, btns[r][0], color::kWhite, color::kBlack, 2);
         d->draw_rect(rx + 146, by, 138, 56, r < 2 ? color::kCyan : color::kMidGray);
@@ -690,8 +695,8 @@ void UiApp::draw_land_power() {
 
 void UiApp::draw_land_footer() {
     auto* d = ctx_.display;
-    d->draw_hline(kPadX, kLFooterY, kLW - 2 * kPadX, color::kGrid);
-    d->draw_text(kPadX, kLFooterY + 8, toast_, color::kLightGray, color::kBlack, 2);
+    d->draw_hline(kCornerPadX, kLFooterY, kLW - 2 * kCornerPadX, color::kGrid);
+    d->draw_text(kCornerPadX, kLFooterY + 12, toast_, color::kLightGray, color::kBlack, 2);
 }
 
 void UiApp::render_landscape() {
@@ -713,16 +718,16 @@ void UiApp::render_landscape() {
 
 void UiApp::draw_port_header() {
     auto* d = ctx_.display;
-    d->draw_hline(0, kPHeaderH - 1, kPW, color::kGrid);
+    d->draw_hline(76, kPHeaderH - 1, kPW - 152, color::kGrid);
     BatteryTelemetry b = ctx_.power ? ctx_.power->telemetry() : BatteryTelemetry{};
     PowerTier tier = ctx_.power ? ctx_.power->tier() : PowerTier::kNormal;
     uint16_t tier_col = (tier == PowerTier::kNormal) ? color::kGreen :
                         (tier == PowerTier::kEcoThrottle ? color::kAmber : color::kRed);
-    d->draw_text(24, 10, "P4 SDR-LP", color::kCyan, color::kBlack, 2);
+    d->draw_text(76, 16, "P4 SDR", color::kCyan, color::kBlack, 2);
     char bstr[48];
-    if (b.valid) snprintf(bstr, sizeof(bstr), "%u.%02uV %+dmA %u%%", b.voltage_mv / 1000, (b.voltage_mv % 1000) / 10, b.current_ma, b.soc_percent);
+    if (b.valid) snprintf(bstr, sizeof(bstr), "%u.%02uV %+dmA", b.voltage_mv / 1000, (b.voltage_mv % 1000) / 10, b.current_ma);
     else         snprintf(bstr, sizeof(bstr), "USB PWR");
-    d->draw_text(240, 10, bstr, tier_col, color::kBlack, 2);
+    d->draw_text(210, 16, bstr, tier_col, color::kBlack, 2);
 }
 
 void UiApp::draw_port_radio_bar() {
@@ -790,8 +795,8 @@ void UiApp::draw_port_power() {
 
 void UiApp::draw_port_footer() {
     auto* d = ctx_.display;
-    d->draw_hline(0, kPFooterY, kPW, color::kGrid);
-    d->draw_text(24, kPFooterY + 12, toast_, color::kLightGray, color::kBlack, 2);
+    d->draw_hline(76, kPFooterY, kPW - 152, color::kGrid);
+    d->draw_text(76, kPFooterY + 12, toast_, color::kLightGray, color::kBlack, 2);
 }
 
 void UiApp::render_portrait() {

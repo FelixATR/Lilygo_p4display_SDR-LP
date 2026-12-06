@@ -51,6 +51,19 @@ void Rm69a10Display::map_touch(int px, int py, int* lx, int* ly) const {
     if (ly) *ly = std::clamp(out_y, 0, height() - 1);
 }
 
+bool IRAM_ATTR Rm69a10Display::on_refresh_done_cb(esp_lcd_panel_handle_t panel,
+                                                  esp_lcd_dpi_panel_event_data_t* edata,
+                                                  void* user_ctx) {
+    (void)panel;
+    (void)edata;
+    auto* self = static_cast<Rm69a10Display*>(user_ctx);
+    BaseType_t woken = pdFALSE;
+    if (self && self->vsync_sem_) {
+        xSemaphoreGiveFromISR(self->vsync_sem_, &woken);
+    }
+    return woken == pdTRUE;
+}
+
 esp_err_t Rm69a10Display::send_init_sequence() {
     if (!dbi_io_) return ESP_ERR_INVALID_STATE;
     for (const auto& c : kRm69a10Init) {
@@ -112,13 +125,15 @@ esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness,
         ESP_LOGI(TAG, "RM69A10 chip ID: 0x%02X", chip_id);
     }
 
-    // 3. Zero-copy DPI Video Panel (1 framebuffer in 200 MHz PSRAM @ 48 MHz DPI clock)
+    // 3. Zero-copy double-buffered DPI Video Panel (2 FBs in 200 MHz PSRAM @ 48 MHz DPI)
+    // Drawing happens on the hidden back buffer while MIPI-DSI scans the front buffer,
+    // then present() flips the scanout pointer on VSYNC -> 0 flicker, 0 DMA2D copy!
     esp_lcd_dpi_panel_config_t dpi_cfg = {};
     dpi_cfg.virtual_channel = 0;
     dpi_cfg.dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT;
     dpi_cfg.dpi_clock_freq_mhz = p4_pins::kDisplayDpiClkMhz;
     dpi_cfg.pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565;
-    dpi_cfg.num_fbs = 1;
+    dpi_cfg.num_fbs = 2;
     dpi_cfg.video_timing.h_size = native_w_;
     dpi_cfg.video_timing.v_size = native_h_;
     dpi_cfg.video_timing.hsync_pulse_width = p4_pins::kDisplayHsync;
@@ -135,18 +150,32 @@ esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness,
         return err;
     }
 
-    // Grab zero-copy pointer to DPI panel's direct PSRAM scanout framebuffer
-    void* raw_fb = nullptr;
-    err = esp_lcd_dpi_panel_get_frame_buffer(panel_, 1, &raw_fb);
-    if (err != ESP_OK || !raw_fb) {
-        ESP_LOGE(TAG, "esp_lcd_dpi_panel_get_frame_buffer failed: %s", esp_err_to_name(err));
+    // Grab zero-copy pointers to BOTH DPI framebuffers
+    void* raw_fb0 = nullptr;
+    void* raw_fb1 = nullptr;
+    err = esp_lcd_dpi_panel_get_frame_buffer(panel_, 2, &raw_fb0, &raw_fb1);
+    if (err != ESP_OK || !raw_fb0 || !raw_fb1) {
+        ESP_LOGE(TAG, "esp_lcd_dpi_panel_get_frame_buffer(2) failed: %s", esp_err_to_name(err));
         return ESP_ERR_NO_MEM;
     }
-    fb_ = static_cast<uint16_t*>(raw_fb);
+    fbs_[0] = static_cast<uint16_t*>(raw_fb0);
+    fbs_[1] = static_cast<uint16_t*>(raw_fb1);
 
-    // Clear framebuffer to true black BEFORE turning panel on
-    clear(color::kBlack);
-    present();
+    vsync_sem_ = xSemaphoreCreateBinary();
+    if (vsync_sem_) {
+        esp_lcd_dpi_panel_event_callbacks_t cbs = {};
+        cbs.on_refresh_done = on_refresh_done_cb;
+        esp_lcd_dpi_panel_register_event_callbacks(panel_, &cbs, this);
+    }
+
+    // Clear BOTH framebuffers to true black BEFORE turning panel on
+    const size_t fb_bytes = static_cast<size_t>(native_w_) * native_h_ * sizeof(uint16_t);
+    std::memset(fbs_[0], 0, fb_bytes);
+    std::memset(fbs_[1], 0, fb_bytes);
+    esp_cache_msync(fbs_[0], fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    esp_cache_msync(fbs_[1], fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    back_idx_ = 1;
+    fb_ = fbs_[back_idx_];
 
     err = send_init_sequence();
     if (err != ESP_OK) return err;
@@ -160,7 +189,7 @@ esp_err_t Rm69a10Display::init(Xl95x5* host_expander, uint8_t target_brightness,
     vTaskDelay(pdMS_TO_TICKS(30));
     ramp_brightness(target_brightness, 8, 12);
 
-    ESP_LOGI(TAG, "RM69A10 4.1\" AMOLED (%dx%d logical, %d MHz DPI, zero-copy) online at bri %u/255",
+    ESP_LOGI(TAG, "RM69A10 4.1\" AMOLED (%dx%d logical, %d MHz DPI, VSYNC 2xFB) online at bri %u/255",
              width(), height(), p4_pins::kDisplayDpiClkMhz, brightness_);
     return ESP_OK;
 }
@@ -342,8 +371,20 @@ void Rm69a10Display::draw_text(int x, int y, const char* text, uint16_t fg, uint
 }
 
 esp_err_t Rm69a10Display::present() {
-    if (!fb_) return ESP_ERR_INVALID_STATE;
-    // Flush D-cache to PSRAM so MIPI-DSI DPI DMA scans out the updated pixels cleanly
-    const size_t fb_bytes = static_cast<size_t>(native_w_) * native_h_ * sizeof(uint16_t);
-    return esp_cache_msync(fb_, fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    if (!panel_ || !fb_) return ESP_ERR_INVALID_STATE;
+    // Passing our own DPI framebuffer pointer makes esp_lcd_panel_dpi flush cache
+    // and swap cur_fb_index with ZERO copy!
+    esp_err_t err = esp_lcd_panel_draw_bitmap(panel_, 0, 0, native_w_, native_h_, fb_);
+    if (err != ESP_OK) return err;
+
+    // Wait for one VSYNC so DMA has switched away from the previous front buffer
+    // before we begin drawing the next frame into it (completely eliminates flicker!)
+    if (vsync_sem_) {
+        xSemaphoreTake(vsync_sem_, 0);  // Clear stale tick
+        xSemaphoreTake(vsync_sem_, pdMS_TO_TICKS(45));
+    }
+
+    back_idx_ ^= 1U;
+    fb_ = fbs_[back_idx_];
+    return ESP_OK;
 }

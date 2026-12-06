@@ -95,12 +95,18 @@ private:
     }
 
     esp_err_t send_init_sequence();
+    static bool IRAM_ATTR on_refresh_done_cb(esp_lcd_panel_handle_t panel,
+                                             esp_lcd_dpi_panel_event_data_t* edata,
+                                             void* user_ctx);
 
     Xl95x5* expander_ = nullptr;
     esp_lcd_dsi_bus_handle_t dsi_bus_ = nullptr;
     esp_lcd_panel_io_handle_t dbi_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
+    SemaphoreHandle_t vsync_sem_ = nullptr;
 
+    uint16_t* fbs_[2] = {nullptr, nullptr};
+    uint8_t back_idx_ = 1;
     uint16_t* fb_ = nullptr;
     int native_w_ = 568;
     int native_h_ = 1232;
